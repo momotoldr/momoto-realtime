@@ -22,6 +22,8 @@ import { SocketEvents } from './types/events.js'
 const NODE_TTL_MS = 15_000
 /** Refreshed well inside the TTL, so one slow write is not mistaken for a dead node. */
 const HEARTBEAT_MS = 5_000
+/** How often the live room count is logged. */
+const ROOM_COUNT_MS = 60_000
 /** How long the drain spreads socket closes over, so reconnects don't arrive as one spike. */
 const DRAIN_WINDOW_MS = 5_000
 /** Backstop: stop waiting on a drain that isn't finishing and go. */
@@ -84,6 +86,21 @@ async function sweep(): Promise<void> {
 const sweeper = setInterval(() => void sweep(), 30_000)
 sweeper.unref()
 
+/**
+ * How close the booth is to `ROOMS_MAX_ACTIVE`, before it starts refusing rooms.
+ *
+ * With Redis the counts cover every instance and each of them logs the same number, so
+ * chart the maximum, never the sum.
+ */
+const roomCounter = setInterval(() => {
+  void Promise.all([roomStore.activeCount(), roomStore.occupiedCount()])
+    .then(([active, occupied]) =>
+      logger.info('rooms.count', { active, occupied, limit: env.roomsMaxActive }),
+    )
+    .catch((err: unknown) => logger.error('rooms.count.failed', { err: String(err) }))
+}, ROOM_COUNT_MS)
+roomCounter.unref()
+
 if (!redisEnabled && process.env.NODE_ENV === 'production') {
   // Not fatal: one instance with in-memory rooms is a working server, just one where
   // every deploy still ends every live room. Loud, because that is rarely intended.
@@ -118,7 +135,7 @@ let shuttingDown = false
  * `draining` and deliberately does not `leave` (see `lifecycle.ts`): these clients are
  * coming back to the new instance to reclaim exactly the seats they hold now.
  */
-function shutdown(signal: string): void {
+function shutdown(signal: string, exitCode = 0): void {
   if (shuttingDown) return
   shuttingDown = true
   beginDraining() // `/healthz` starts answering 503 immediately
@@ -129,6 +146,7 @@ function shutdown(signal: string): void {
   stopExpiryPoller()
   if (heartbeat) clearInterval(heartbeat)
   clearInterval(sweeper)
+  clearInterval(roomCounter)
 
   void (async () => {
     try {
@@ -160,7 +178,7 @@ function shutdown(signal: string): void {
     } catch (err) {
       logger.error('server.drain.failed', { err: err instanceof Error ? err.message : String(err) })
     } finally {
-      process.exit(0)
+      process.exit(exitCode)
     }
   })()
 
@@ -186,7 +204,8 @@ process.on('unhandledRejection', (reason) => {
 
 // An uncaught exception is different: the process may be in an undefined state, so
 // we log and let the platform restart us rather than serve from a corrupt process.
+// Exit 1, because Railway's default policy only restarts a service that failed.
 process.on('uncaughtException', (err) => {
   logger.error('process.uncaught_exception', { err: err.message, stack: err.stack })
-  shutdown('uncaughtException')
+  shutdown('uncaughtException', 1)
 })

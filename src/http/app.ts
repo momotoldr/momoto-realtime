@@ -6,6 +6,7 @@ import { env } from '../config/env.js'
 import { isDraining } from '../lifecycle.js'
 import { redisEnabled, redisHasConnected } from '../lib/redis.js'
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js'
+import { requestLog } from './middleware/requestLog.js'
 import { roomsRouter } from './routes/rooms.js'
 import { turnRouter } from './routes/turn.js'
 
@@ -49,9 +50,6 @@ export function createApp(): Express {
     res.setHeader('Cache-Control', 'no-store')
     next()
   })
-  // Only `POST /rooms { capacity }` has a body here, and it's a single number.
-  app.use(express.json({ limit: '1kb' }))
-
   /**
    * Readiness, not liveness — the platform routes on this and decides when it is safe
    * to stop the previous deployment, so it answers for exactly two situations.
@@ -77,6 +75,11 @@ export function createApp(): Express {
     }
     res.json({ status: 'ok', uptime: process.uptime() })
   })
+
+  // After `/healthz`, whose probes would drown everything else.
+  app.use(requestLog)
+  // Only `POST /rooms { capacity }` has a body here, and it's a single number.
+  app.use(express.json({ limit: '1kb' }))
 
   app.use('/rooms', roomsRouter)
   app.use('/turn-credentials', turnRouter)
