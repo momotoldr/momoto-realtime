@@ -1,6 +1,7 @@
 import type { ErrorRequestHandler, RequestHandler } from 'express'
 
 import { logger } from '../../lib/logger.js'
+import { routePattern } from './requestLog.js'
 
 /** Unmatched route — answer with the same JSON error shape as everything else. */
 export const notFoundHandler: RequestHandler = (_req, res) => {
@@ -40,7 +41,9 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
   }
 
   logger.error('http.unhandled_error', {
-    path: req.path,
+    requestId: req.requestId,
+    // The pattern, not the path: `/rooms/:id` holds a live room's code.
+    route: routePattern(req),
     method: req.method,
     err: err instanceof Error ? err.message : String(err),
     stack: err instanceof Error ? err.stack : undefined,
