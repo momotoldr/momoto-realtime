@@ -16,7 +16,7 @@ import type { AppSocket } from './server.js'
 export function runSocketOp(event: string, socket: AppSocket, op: () => Promise<void>): void {
   void op().catch((err: unknown) => {
     logger.error('socket.op.failed', {
-      event,
+      socketEvent: event,
       socketId: socket.id,
       roomId: socket.data.roomId,
       err: err instanceof Error ? err.message : String(err),

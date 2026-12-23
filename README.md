@@ -125,7 +125,8 @@ stable per-tab id that lets a dropped connection reclaim its own seat.
   `peer:announce` 30 / 10 s. Per IP: the HTTP limits above.
 - **GC** — minted-but-unjoined reservations, ended-room codes and rate-limit windows are
   reclaimed by a 30 s sweep.
-- **Logging** — structured JSON, no PII or secrets.
+- **Logging** — structured JSON, no PII or secrets. One `http.request` line per request, and
+  `rooms.count` every minute. Room codes are cut short; count rooms by `roomHash`.
 
 ## Deployment
 
@@ -149,7 +150,7 @@ src/
   http/app.ts                Express app (helmet, CORS, /healthz)
   http/routes/rooms.ts       POST /rooms, GET /rooms/:id
   http/routes/turn.ts        GET /turn-credentials
-  http/middleware/           404 + terminal error handler
+  http/middleware/           request log + 404 + terminal error handler
   lib/logger.ts              structured JSON logger
   lib/rateLimiter.ts         fixed-window rate limiter
   rooms/roomCode.ts          crypto-strong room-code minting
