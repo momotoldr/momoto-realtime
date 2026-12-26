@@ -10,6 +10,9 @@ import { joinKey, joinLimiter } from '../rateLimits.js'
 import { isValidRoomId, isValidSessionEnd } from '../validate.js'
 
 async function joinRoom(io: IoServer, socket: AppSocket, roomId: string): Promise<void> {
+  // Gone while this join waited its turn: a seat taken now would have nobody to free it.
+  if (!socket.connected) return
+
   // Out of guesses: answer as if the code were wrong, without looking. Saying "slow
   // down" instead would tell a guesser exactly when to switch address, and a real
   // member never gets here (see `codeGuessLimiter`).
@@ -18,6 +21,17 @@ async function joinRoom(io: IoServer, socket: AppSocket, roomId: string): Promis
     socket.emit(SocketEvents.roomNotFound)
     logger.warn('room.join.guess_limited', { socketId: socket.id })
     return
+  }
+
+  // One connection, one room. Disconnecting frees only the room in `socket.data.roomId`,
+  // so any other seat this socket held would stay taken until the process restarts, and
+  // one script could fill the booth that way. Left *before* joining, so that a store
+  // failure in between costs a seat rather than stranding one.
+  const previous = socket.data.roomId
+  if (previous && previous !== roomId) {
+    await socket.leave(previous)
+    await leaveRoom(io, socket, previous)
+    socket.data.roomId = undefined
   }
 
   const result = await roomStore.join(roomId, socket.id, socket.data.clientId ?? null)
@@ -39,6 +53,10 @@ async function joinRoom(io: IoServer, socket: AppSocket, roomId: string): Promis
     return
   }
 
+  // Recorded as soon as the seat is ours, so a disconnect frees it even if a step below
+  // fails.
+  socket.data.roomId = roomId
+
   // This join took over the slot of one of this client's own earlier sockets (a
   // reconnect after a dropped connection, or a reload). Drop the superseded socket
   // so it can't linger in the room; the store already forgot it, so its disconnect
@@ -53,8 +71,10 @@ async function joinRoom(io: IoServer, socket: AppSocket, roomId: string): Promis
     logger.info('room.rejoin', { socketId: socket.id, roomId, replaced: result.replaced })
   }
 
-  socket.join(roomId)
-  socket.data.roomId = roomId
+  // Left while the seat was being taken: the disconnect waiting its turn frees it.
+  if (!socket.connected) return
+
+  await socket.join(roomId)
   socket.emit(SocketEvents.roomJoined, {
     roomId,
     selfId: socket.id,
@@ -95,6 +115,16 @@ async function leaveRoom(io: IoServer, socket: AppSocket, roomId: string): Promi
  * the session window, and disconnect cleanup. The FE derives host = first member.
  */
 export function registerRoomHandlers(io: IoServer, socket: AppSocket): void {
+  // Taking and freeing seats, one at a time and in the order asked. Both wait on the
+  // store, so side by side two joins would each miss the other's seat, and a disconnect
+  // would find no room to leave while a join was still on its way to one.
+  let lastSeatChange: Promise<void> = Promise.resolve()
+  const inTurn = (op: () => Promise<void>): Promise<void> => {
+    const run = lastSeatChange.then(op)
+    lastSeatChange = run.catch(() => undefined) // reported by `runSocketOp`
+    return run
+  }
+
   socket.on(SocketEvents.roomJoin, (roomId) => {
     if (!isValidRoomId(roomId)) {
       logger.warn('room.join.invalid', { socketId: socket.id })
@@ -105,7 +135,7 @@ export function registerRoomHandlers(io: IoServer, socket: AppSocket): void {
       return
     }
 
-    runSocketOp(SocketEvents.roomJoin, socket, () => joinRoom(io, socket, roomId))
+    runSocketOp(SocketEvents.roomJoin, socket, () => inTurn(() => joinRoom(io, socket, roomId)))
   })
 
   // Host opens the session window. The room lifecycle lives here rather than in
@@ -137,17 +167,22 @@ export function registerRoomHandlers(io: IoServer, socket: AppSocket): void {
   })
 
   socket.on('disconnect', () => {
-    const roomId = socket.data.roomId
-    if (!roomId) return
     // A drain is not a leave. This process is closing its sockets because it is being
     // replaced, and every one of these clients is about to reconnect to the new
     // instance and reclaim its seat. Running `leave` here would drop them from the room
     // and tell their friend they left, a second before they reappear — so the seats
     // stay, and the sweeper frees the ones nobody comes back for.
     if (isDraining()) {
-      logger.info('room.leave.draining', { socketId: socket.id, roomId })
+      const { roomId } = socket.data
+      if (roomId) logger.info('room.leave.draining', { socketId: socket.id, roomId })
       return
     }
-    runSocketOp('disconnect', socket, () => leaveRoom(io, socket, roomId))
+    runSocketOp('disconnect', socket, () =>
+      inTurn(async () => {
+        // Read in turn, not up front: a join still in flight sets it.
+        const roomId = socket.data.roomId
+        if (roomId) await leaveRoom(io, socket, roomId)
+      }),
+    )
   })
 }
