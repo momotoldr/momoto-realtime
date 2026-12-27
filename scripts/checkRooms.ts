@@ -122,10 +122,13 @@ async function main(): Promise<number> {
     return body.roomId
   }
 
-  const lookup = async (roomId: string): Promise<{ status: string; capacity: number | null }> =>
+  const lookup = async (
+    roomId: string,
+  ): Promise<{ status: string; capacity: number | null; members: number }> =>
     (await (await fetch(`${url}/rooms/${roomId}`, { headers: { origin } })).json()) as {
       status: string
       capacity: number | null
+      members: number
     }
 
   try {
@@ -375,6 +378,62 @@ async function main(): Promise<number> {
 
     alice.emit('session:end', booth)
     await sleep(300)
+
+    // ── One connection, one room ─────────────────────────────────────────────
+    // A seat is only given back when its socket leaves, so a socket allowed to hold two
+    // would strand the first: one script could fill the booth and walk away from it.
+    const roomA = await createRoom(2)
+    const roomB = await createRoom(2)
+    const roomC = await createRoom(2)
+    const witness = await connect('check-witness')
+    const mover = await connect('check-mover')
+    const witnessJoin = expect<Joined>(witness, 'room:joined')
+    witness.emit('room:join', roomA)
+    await witnessJoin
+    const moverJoin = expect<Joined>(mover, 'room:joined')
+    mover.emit('room:join', roomA)
+    const moverId = (await moverJoin)?.selfId
+
+    const seenLeaving = expect<{ peerId: string }>(witness, 'room:peer-left', 3_000)
+    const moved = expect<Joined>(mover, 'room:joined')
+    mover.emit('room:join', roomB)
+    ok('a socket can move to another room', (await moved)?.roomId === roomB)
+    ok('moving gives up the old seat', (await seenLeaving)?.peerId === moverId)
+    const strayCountdown = expect(mover, 'session:countdown-start', 1_500)
+    witness.emit('session:start')
+    ok('the old room no longer reaches it', (await strayCountdown) === null)
+
+    // Both joins are in flight together, so neither can see the other's seat.
+    const burst = await connect('check-burst')
+    burst.emit('room:join', roomB)
+    burst.emit('room:join', roomC)
+    await sleep(800)
+    const [inB, inC] = [await lookup(roomB), await lookup(roomC)]
+    ok(
+      'joins sent together still leave one seat',
+      inB.members === 1 && inC.members === 1,
+      `B=${inB.members} C=${inC.members}`,
+    )
+    burst.close()
+    mover.close()
+    await sleep(500)
+    const [leftB, leftC] = [await lookup(roomB), await lookup(roomC)]
+    ok(
+      'closing the socket frees every seat it took',
+      leftB.members === 0 && leftC.members === 0,
+      `B=${leftB.members} C=${leftC.members}`,
+    )
+
+    // Gone before the join finishes. Timing-dependent, hence several attempts.
+    const hasty = await Promise.all([1, 2, 3, 4, 5].map((n) => connect(`check-hasty-${n}`)))
+    const hastyRoom = await createRoom(4)
+    for (const socket of hasty) {
+      socket.emit('room:join', hastyRoom)
+      setTimeout(() => socket.close(), 0)
+    }
+    await sleep(800)
+    const afterHasty = await lookup(hastyRoom)
+    ok('leaving mid-join strands no seat', afterHasty.members === 0, `${afterHasty.members} left`)
 
     // TURN credentials: not part of the store, but the booth cannot hold a call without
     // them, so a green room suite that hid a broken TURN route would be misleading.
